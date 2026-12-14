@@ -19,8 +19,10 @@ from app.compiler import (
     GeminiBackend,
     LLMRuleCompiler,
     MistralBackend,
+    _compute_rate_limit_cooldown,
     validate_and_normalize_ast,
 )
+from app.rule_parser import try_parse_rule_deterministically
 from app.evaluator import CompiledRuleset, RuleOutcome, evaluate_condition
 from app.facts import BUILTIN_FACTS, EVENT_FIELD_PATHS, FEATURE_REGISTRY, EvalContext, EventHistory
 from app.main import create_app
@@ -516,8 +518,8 @@ def test_gemini_api_keys_round_robin_and_per_key_429_503_failover(
     monkeypatch.setenv("FALLBACK_LLM_MODEL", "openai/gpt-oss-20b")
 
     compiler = LLMRuleCompiler.from_env()
-    assert compiler.chunk_size == 10
-    assert CHUNK_SIZE == 10
+    assert compiler.chunk_size == 4
+    assert CHUNK_SIZE == 4
     assert [b.name for b in compiler.backends] == [
         "gemini:gemini-3.5-flash-lite#k1",
         "gemini:gemini-3.5-flash-lite#k2",
@@ -693,10 +695,239 @@ def test_session_compile_deadlines_and_production_warning_logs(
 
     asyncio.run(run())
 
-    assert recorded_deadlines == [
-        ("R-START", 6.5),
-        ("R-UPD", 5.0),
-        ("R-FAIL", 5.0),
-    ]
+    assert [v for v, _ in recorded_deadlines] == ["R-START", "R-UPD", "R-FAIL"]
+    assert 6.5 <= recorded_deadlines[0][1] <= 6.8
+    assert 6.2 <= recorded_deadlines[1][1] <= 6.5
+    assert 6.2 <= recorded_deadlines[2][1] <= 6.5
     warn_lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("status=422" in line and "session=S-DL" in line for line in warn_lines)
+
+
+# ---------------------------------------------------------------------------
+# 8. Post-Evaluation Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_429_cooldown_parses_retry_in_instead_of_300s_poison_pill() -> None:
+    # Transient Gemini per-minute 429 with "Please retry in 8.4s" MUST NOT trigger 300s blackout
+    assert _compute_rate_limit_cooldown("HTTP 429 RESOURCE_EXHAUSTED. Please retry in 8.4s.", 15.0) == 8.4
+    # Clamped upper bound for transient RPM retry
+    assert _compute_rate_limit_cooldown("Rate limit reached, try again in 45s", 15.0) == 25.0
+    # True daily quota exhaustion gets 300s
+    assert _compute_rate_limit_cooldown("GenerateRequestsPerDayPerProjectPerModel exceeded", 15.0) == 300.0
+    # Generic 429 without delay falls back to default cooldown
+    assert _compute_rate_limit_cooldown("HTTP 429 RESOURCE_EXHAUSTED", 15.0) == 15.0
+
+
+def test_from_env_wires_both_fallback_and_mistral_simultaneously(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEYS", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "g1")
+    monkeypatch.setenv("GEMINI_MODELS", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("FALLBACK_LLM_API_KEY", "groq-key")
+    monkeypatch.setenv("FALLBACK_LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("FALLBACK_LLM_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("MISTRAL_API_KEY", "mistral-key")
+
+    compiler = LLMRuleCompiler.from_env()
+    assert [b.name for b in compiler.backends] == [
+        "gemini:gemini-3.5-flash-lite",
+        "groq:openai/gpt-oss-120b",
+        "mistral:mistral-small-latest",
+    ]
+
+
+def test_ast_validator_canonicalizes_exact_irregular_aliases_without_touching_unknown_windows() -> None:
+    _, when1, _, _ = validate_and_normalize_ast({
+        "idx": 0,
+        "when": {
+            "all": [
+                {"fact": "f.out_count_60m", "op": "gte", "value": 3},
+                {"fact": "f.failed_logins_25m", "op": "gte", "value": 2},
+                {"fact": "f.card_count_30m", "op": "gte", "value": 4},
+                {"fact": "f.failed_logins_15m", "op": "gte", "value": 3},  # genuinely unsupported!
+            ]
+        },
+        "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False},
+        "stop": False,
+    })
+    facts = [c["fact"] for c in when1["all"]]
+    assert facts == [
+        "f.out_cnt_60m",
+        "f.failed_25m",
+        "f.card_30m",
+        "f.failed_logins_15m",
+    ]
+
+
+def test_deterministic_parser_fast_path_bypasses_llm_and_falls_back_on_ambiguity() -> None:
+    async def run() -> None:
+        calls = 0
+
+        async def llm_handler(items: list[dict[str, Any]], _t: float) -> str:
+            nonlocal calls
+            calls += 1
+            return json.dumps({"compiled_rules": [_ok_rule_item(it["idx"]) for it in items]})
+
+        compiler = LLMRuleCompiler([FakeBackend("mock:llm", llm_handler)])
+
+        # Exact §1.7 rule -> parsed deterministically with ZERO LLM calls!
+        rs = await compiler.compile_ruleset(
+            _rules_payload([
+                (
+                    "R-DET",
+                    True,
+                    "If the customer has failed to log in 2 or more times in the 45 minutes before this event, "
+                    "and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, "
+                    "and keep checking the rest.",
+                )
+            ]),
+            deadline_sec=3.0,
+        )
+        assert calls == 0
+        assert rs.rules[0].when == {
+            "all": [
+                {"fact": "f.failed_logins_45m", "op": "gte", "value": 2},
+                {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+            ]
+        }
+        assert rs.rules[0].then == RuleOutcome("HOLD", "ACCOUNT_TAKEOVER", False)
+        assert rs.rules[0].stop is False
+
+        # Ambiguous/freeform text MUST return None from deterministic parser and fall back to LLM
+        assert try_parse_rule_deterministically("If something weird happens, maybe decline it.") is None
+        # Unstated [INC]/[EXCL] on 60m payee senders (payers_60m vs senders_to_cp_60m) MUST defer to LLM
+        assert (
+            try_parse_rule_deterministically(
+                "If the number of different accounts that transferred to this payee in the 60 minutes "
+                "before this event is 3 or more, hold it for the analysts as mule activity, and keep checking the rest."
+            )
+            is None
+        )
+        # Outer ", and" after "either A or B" MUST group as (A or B) and C, NEVER A or (B and C)
+        parsed_outer = try_parse_rule_deterministically(
+            "If either the amount is 50000 Taka or more or the transfer rail is RTGS, "
+            "and the bank's analysts have confirmed this payee as a fraudster, "
+            "decline it as mule activity, freeze the account, and don't check any further rules."
+        )
+        assert parsed_outer is not None
+        assert parsed_outer[0] == {
+            "all": [
+                {
+                    "any": [
+                        {"fact": "event.amount", "op": "gte", "value": 50000},
+                        {"fact": "event.rail", "op": "eq", "value": "RTGS"},
+                    ]
+                },
+                {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True},
+            ]
+        }
+
+        rs_fb = await compiler.compile_ruleset(
+            _rules_payload([("R-FB", True, "If something weird happens, maybe decline it.")]),
+            deadline_sec=3.0,
+        )
+        assert calls == 1
+        assert len(rs_fb.rules) == 1
+
+    asyncio.run(run())
+
+
+def test_shared_in_flight_failure_takeover_succeeds_for_longer_deadline_caller() -> None:
+    async def run() -> None:
+        attempt = 0
+
+        async def flaky_handler(items: list[dict[str, Any]], timeout_sec: float) -> str:
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                await asyncio.sleep(0.35)
+                raise BackendCallError("first caller timed out")
+            return json.dumps({"compiled_rules": [_ok_rule_item(it["idx"]) for it in items]})
+
+        compiler = LLMRuleCompiler([FakeBackend("mock:flaky", flaky_handler)])
+        p1 = _rules_payload([("R-1", True, "shared takeover text")], "V1")
+        p2 = _rules_payload([("R-2", True, "shared takeover text")], "V2")
+
+        # Caller 1 has short deadline (0.25s) and fails; Caller 2 (3.0s) takes over and succeeds!
+        t1 = asyncio.create_task(compiler.compile_ruleset(p1, deadline_sec=0.25))
+        await asyncio.sleep(0.02)
+        t2 = asyncio.create_task(compiler.compile_ruleset(p2, deadline_sec=3.0))
+
+        with pytest.raises(CompilationError):
+            await t1
+        rs2 = await t2
+        assert len(rs2.rules) == 1
+        assert rs2.rules[0].id == "R-2"
+
+    asyncio.run(run())
+
+
+def test_multi_gap_fast_skip_resolves_in_single_timeout_window() -> None:
+    async def run() -> None:
+        class EmptyCompiler:
+            async def compile_ruleset(self, rules_payload: dict[str, Any], deadline_sec: float) -> CompiledRuleset:
+                return CompiledRuleset(
+                    version=rules_payload["version"],
+                    default=RuleOutcome("APPROVE", "NONE"),
+                    rules=[],
+                )
+
+            async def warmup(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+        app = create_app(compiler=EmptyCompiler())
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                start = {
+                    "session_id": "S-MGAP",
+                    "seq": 1,
+                    "type": "SESSION_START",
+                    "ts": "2026-12-10T22:30:00+06:00",
+                    "received_at": "2026-12-10T22:30:00+06:00",
+                    "config": {
+                        "night_start": "2026-12-10T22:30:00+06:00",
+                        "night_end": "2026-12-11T04:00:00+06:00",
+                        "hold_capacity_per_hour": 5,
+                        "gap_timeout_ms": 150,
+                        "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                        "rules": _rules_payload([], version="R-1"),
+                    },
+                }
+                r1 = await client.post("/decide", content=json.dumps(start).encode("utf-8"))
+                assert r1.status_code == 200
+
+                # Drop seq 2, 3, 4 simultaneously; send seq 5 -> must resolve in ~150ms, NOT ~450ms!
+                t0 = time.monotonic()
+                seq5 = {
+                    "session_id": "S-MGAP",
+                    "seq": 5,
+                    "type": "SESSION_END",
+                    "ts": "2026-12-10T22:35:00+06:00",
+                    "received_at": "2026-12-10T22:35:00+06:00",
+                }
+                r5 = await client.post("/decide", content=json.dumps(seq5).encode("utf-8"))
+                elapsed = time.monotonic() - t0
+                assert r5.status_code == 200
+                assert elapsed < 0.35
+
+                # All 3 dropped seqs (2, 3, 4) must now return 409 STALE_SEQ
+                for dropped in (2, 3, 4):
+                    rd = await client.post(
+                        "/decide",
+                        content=json.dumps({
+                            "session_id": "S-MGAP",
+                            "seq": dropped,
+                            "type": "SESSION_END",
+                            "ts": f"2026-12-10T22:3{dropped}:00+06:00",
+                            "received_at": f"2026-12-10T22:3{dropped}:00+06:00",
+                        }).encode("utf-8"),
+                    )
+                    assert rd.status_code == 409 and rd.json() == {"error": "STALE_SEQ"}
+
+    asyncio.run(run())

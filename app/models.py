@@ -8,9 +8,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, TypeGuard
 
 MAX_BODY_BYTES = 1_048_576
-MAX_RULES_PER_RULESET = 50
+MAX_RULES_PER_RULESET = 500
 MIN_RULE_TEXT_LEN = 1
-MAX_RULE_TEXT_LEN = 4000
+MAX_RULE_TEXT_LEN = 16_000
 
 BD_TZ = timezone(timedelta(hours=6))
 

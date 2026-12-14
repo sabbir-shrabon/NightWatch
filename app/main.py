@@ -5,6 +5,9 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import json
 import logging
+import os
+from pathlib import Path
+import sys
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -16,8 +19,28 @@ from app.session import RuleCompilerProtocol, SessionManager
 logger = logging.getLogger(__name__)
 
 
+def _load_local_dotenv() -> None:
+    """Load .env for local runs without overriding existing environment variables or polluting pytest."""
+    if "pytest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ:
+        return
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
 def create_app(compiler: RuleCompilerProtocol | None = None) -> FastAPI:
     """Create the Night Watch FastAPI application with an injectable rule compiler."""
+    if compiler is None:
+        _load_local_dotenv()
     active_compiler: RuleCompilerProtocol = (
         compiler if compiler is not None else LLMRuleCompiler.from_env()
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
@@ -26,8 +27,9 @@ from app.models import (
 logger = logging.getLogger(__name__)
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
-SESSION_START_COMPILE_DEADLINE_SEC = 6.5
-RULES_UPDATE_COMPILE_DEADLINE_SEC = 5.0
+SESSION_START_COMPILE_DEADLINE_SEC = 6.8
+RULES_UPDATE_COMPILE_DEADLINE_SEC = 6.5
+MAX_TOTAL_COMPILE_BUDGET_SEC = 7.2
 
 SessionStatus = Literal["UNINITIALIZED", "ACTIVE", "ACTIVE_NO_RULES", "ENDED"]
 
@@ -78,6 +80,7 @@ class PendingEntry:
     sanitized_event: dict[str, Any]
     canonical: str
     shared_future: asyncio.Future[tuple[int, dict[str, Any]]]
+    enqueued_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass(slots=True)
@@ -316,10 +319,14 @@ class SessionManager:
                     if event_type == "SESSION_START"
                     else event["rules"]
                 )
-                deadline = (
+                waited = max(0.0, time.monotonic() - entry.enqueued_at)
+                base_deadline = (
                     SESSION_START_COMPILE_DEADLINE_SEC
                     if event_type == "SESSION_START"
                     else RULES_UPDATE_COMPILE_DEADLINE_SEC
+                )
+                deadline = max(
+                    1.5, min(base_deadline, MAX_TOTAL_COMPILE_BUDGET_SEC - waited)
                 )
                 try:
                     compiled_ruleset = await self.compiler.compile_ruleset(
@@ -421,8 +428,12 @@ class SessionManager:
                     or expected_seq in session.pending
                 ):
                     return
-                session.skipped_seqs.add(expected_seq)
-                session.next_seq += 1
+                target_seq = min(session.pending) if session.pending else expected_seq + 1
+                if target_seq <= expected_seq:
+                    target_seq = expected_seq + 1
+                for skipped in range(session.next_seq, target_seq):
+                    session.skipped_seqs.add(skipped)
+                session.next_seq = target_seq
                 session.gap_gen += 1
                 session.gap_task = None
                 session.wakeup.set()

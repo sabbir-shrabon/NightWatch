@@ -12,6 +12,8 @@ import pytest
 from app.models import (
     EVENT_TYPES,
     MAX_BODY_BYTES,
+    MAX_RULES_PER_RULESET,
+    MAX_RULE_TEXT_LEN,
     ValidationError400,
     is_strict_bool,
     is_strict_int,
@@ -515,21 +517,21 @@ def test_session_start_constraints() -> None:
     )
     _expect_400("INVALID_FIELD", validate_and_sanitize_event, dup_rules)
 
-    # > 50 rules -> INVALID_FIELD
+    # > MAX_RULES_PER_RULESET rules -> INVALID_FIELD
     too_many_rules = copy.deepcopy(start)
     too_many_rules["config"]["rules"]["rules"] = [
         {"id": f"R-{i}", "priority": i, "enabled": True, "text": "approve it with no fraud reason, and keep checking the rest."}
-        for i in range(51)
+        for i in range(MAX_RULES_PER_RULESET + 1)
     ]
     _expect_400("INVALID_FIELD", validate_and_sanitize_event, too_many_rules)
 
-    # Empty rule text ("") and > 4000 chars rule text -> INVALID_FIELD
+    # Empty rule text ("") and > MAX_RULE_TEXT_LEN chars rule text -> INVALID_FIELD
     empty_text = copy.deepcopy(start)
     empty_text["config"]["rules"]["rules"][0]["text"] = ""
     _expect_400("INVALID_FIELD", validate_and_sanitize_event, empty_text)
 
     long_text = copy.deepcopy(start)
-    long_text["config"]["rules"]["rules"][0]["text"] = "x" * 4001
+    long_text["config"]["rules"]["rules"][0]["text"] = "x" * (MAX_RULE_TEXT_LEN + 1)
     _expect_400("INVALID_FIELD", validate_and_sanitize_event, long_text)
 
     # Pipeline system reason in default.reason -> INVALID_FIELD

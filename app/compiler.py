@@ -17,22 +17,43 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 
 from app.evaluator import CompiledRule, CompiledRuleset, RuleOutcome
 from app.models import is_strict_int
+from app.rule_parser import try_parse_rule_deterministically
 from app.session import CompilationError
 
 logger = logging.getLogger(__name__)
 
-CACHE_SCHEMA_VERSION = "v1.4"
+CACHE_SCHEMA_VERSION = "v1.5"
 MAX_CACHE_ENTRIES = 5000
 MAX_AST_DEPTH = 5
 MAX_AST_NODES = 128
 MAX_LIST_LEN = 200
-CHUNK_SIZE = 10
-DEFAULT_GEMINI_MODELS = "gemini-3.5-flash-lite"
+CHUNK_SIZE = 4
+DEFAULT_GEMINI_MODELS = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
 DEFAULT_FALLBACK_BASE_URL = "https://api.mistral.ai/v1"
 DEFAULT_FALLBACK_MODEL = "mistral-small-latest"
 DEFAULT_CONCURRENCY = 8
 DEFAULT_COOLDOWN_SEC = 15.0
 SLOW_COMPILE_WARN_SEC = 3.0
+
+# Safe exact-equivalent aliases for irregular Keyword Table names that LLMs frequently
+# misspell despite referring to the exact same metric, event types, key, window & inclusion.
+# NEVER maps an unsupported window (e.g. failed_logins_15m) to a different window.
+_EXACT_KEYWORD_ALIASES: dict[str, str] = {
+    "f.out_count_60m": "f.out_cnt_60m",
+    "f.failed_logins_25m": "f.failed_25m",
+    "f.card_count_5m": "f.card_cnt_5m",
+    "f.card_count_15m": "f.card_txn_15m",
+    "f.card_count_30m": "f.card_30m",
+    "f.cashout_count_10m": "f.cashouts_10m",
+    "f.transfer_max_60m": "f.tr_max_60m",
+    "f.mins_since_password_reset": "f.mins_since_reset",
+    "f.mins_since_failed_login": "f.mins_since_fail",
+    "f.mins_since_successful_login": "f.mins_since_login",
+    "f.mins_since_outgoing": "f.mins_since_out",
+    "f.new_device_id": "f.new_device",
+    "counterparty.is_fraud": "counterparty.confirmed_fraud",
+    "event.customer.avg_monthly_outgoing": "event.customer.avg_monthly_out",
+}
 
 # ---------------------------------------------------------------------------
 # 1. Recursive Pydantic v2 AST Schema (extra="forbid", strict=True)
@@ -166,6 +187,7 @@ def _validate_and_convert_condition(
     fact_name = cond.fact
     if not fact_name.strip():
         raise ValueError("Empty fact name")
+    fact_name = _EXACT_KEYWORD_ALIASES.get(fact_name, fact_name)
 
     op = cond.op
     val = cond.value
@@ -241,14 +263,14 @@ Include every input {"idx":i,"text":"..."} exactly once with the same idx.
 CONDITIONS (max depth 5):
 - Leaf: {"fact":"<key>","op":"<op>","value":<val>}
 - {"all":[...]} (AND; []=true), {"any":[...]} (OR; []=false), {"not":<Cond>}
-- Ops: eq,neq (scalar str/int/bool/null; case-sensitive); gt,gte,lt,lte (strict int ONLY); in,not_in (scalar list, may be []); contains_any (str list, case-insensitive substring); is_missing (value MUST be null).
+- Ops: eq,neq (scalar str/int/bool; case-sensitive; NEVER emit eq/neq with null for "is missing or null" — ALWAYS use is_missing); gt,gte,lt,lte (strict int ONLY); in,not_in (scalar list, may be []); contains_any (str list, case-insensitive substring); is_missing (value MUST be null).
 
 CONVENTIONS (§1.7):
 - Exact numbers; exact quoted strings (case/spaces/Bangla verbatim).
-- Enums: event.type=LOGIN|DEVICE_CHANGE|SIM_SWAP|PASSWORD_RESET|BENEFICIARY_ADD|TRANSFER|MFS_CASHOUT|CARD_TXN|BILL_PAY|SALARY_CREDIT|REMITTANCE_IN|ANALYST_VERDICT; event.rail=NPSB|BEFTN|RTGS|INTERNAL; event.customer.segment=STUDENT|SALARIED|BUSINESS|ELDERLY ("elderly customers")|EXPAT_FAMILY ("expat family")|GENERAL; event.customer.age_band="18-25"|"26-35"|"36-45"|"46-59"|"60+" ("aged 60 or more"); event.entry_mode=ONLINE|POS; event.verdict=FRAUD|LEGIT. If text states both "elderly customers" and "aged 60 or more", emit BOTH segment=="ELDERLY" AND age_band=="60+".
+- Enums: event.type=LOGIN|DEVICE_CHANGE|SIM_SWAP|PASSWORD_RESET|BENEFICIARY_ADD|TRANSFER|MFS_CASHOUT|CARD_TXN|BILL_PAY|SALARY_CREDIT|REMITTANCE_IN|ANALYST_VERDICT; event.rail=NPSB|BEFTN|RTGS|INTERNAL; event.customer.segment=STUDENT|SALARIED|BUSINESS|ELDERLY ("elderly customers")|EXPAT_FAMILY ("expat family")|GENERAL; event.customer.age_band="18-25"|"26-35"|"36-45"|"46-59"|"60+" ("aged 60 or more"); event.entry_mode=ONLINE|POS; event.verdict=FRAUD|LEGIT. If text states both "elderly customers" and "aged 60 or more", emit BOTH segment=="ELDERLY" AND age_band=="60+". Do NOT add an extra event.type condition unless the text explicitly names an event type (e.g. "sent by RTGS" is ONLY event.rail=="RTGS", not event.type=="TRANSFER").
 - Bounds: "X or more"/"at least X"->gte; "X or less"/"no more than X"->lte; "more than X"->gt; "less than X"->lt.
 - Negation/Missing: "not equal to"/"something other than"->neq; "it is not the case that ..."->{"not":...}; "missing or null"->{"fact":...,"op":"is_missing","value":null}.
-- Lists: "is one of"->in; "is none of"->not_in; "contains any of these, ignoring case"->contains_any; empty list of values->[]; empty list of conditions->{"all":[]} or {"any":[]}.
+- Lists: "is one of"->in; "is none of"->not_in (INCLUDING single-element lists like 'is none of these: "BD"' -> not_in:["BD"], NOT neq!); "contains any of these, ignoring case"->contains_any; empty list of values->[]; "all of an empty list of conditions"->{"all":[]}; "any of an empty list of conditions"->{"any":[]}.
 - Outcomes: approve/hold/decline; account takeover->ACCOUNT_TAKEOVER, mule activity->MULE_ACTIVITY, social engineering scam->SOCIAL_ENGINEERING_SCAM, card testing->CARD_TESTING, dormant reactivation->DORMANT_REACTIVATION, no fraud reason->NONE. freeze=true ONLY if "freeze the account" on DECLINE, else false. stop is INDEPENDENT of freeze: "don't check any further rules"->stop:true; "keep checking the rest"->stop:false (even when freeze:true!).
 
 ANTI-TRAPS:
@@ -312,7 +334,11 @@ f.senders_to_cp_60m: distinct account_id TRANSFER same counterparty.account_id 6
 f.small_card_10m: count CARD_TXN same card_id amount<=100 10m [EXCL]
 f.tr_max_60m: max amount earlier TRANSFER same account_id 60m [EXCL]
 
-LOOKALIKES: f.payers_60m[EXCL] vs f.senders_to_cp_60m[INC]; f.out_sum_30m[EXCL] vs f.out_sum_30m_inc[INC]; f.card_max_30m[EXCL] vs f.card_max_120m[INC]; failed logins ONLY 20/25/30/45/60m (15m->unknown.failed_logins_15m).
+LOOKALIKES & IRREGULAR NAMES (USE EXACT SPELLING):
+- [EXCL] vs [INC]: f.payers_60m[EXCL] vs f.senders_to_cp_60m[INC]; f.out_sum_30m[EXCL] vs f.out_sum_30m_inc[INC]; f.card_max_30m[EXCL] vs f.card_max_120m[INC].
+- KEY DIFFERENCES: f.dev_fail_30m (same DEVICE) vs f.failed_logins_30m (same CUSTOMER); f.cashouts_10m (same ACCOUNT, 10m) vs f.cash_count_60m (same CUSTOMER, 60m); f.dev_people_60m (distinct customers on same DEVICE, LOGIN|TRANSFER) vs f.devices_60m (distinct devices of same CUSTOMER, LOGIN).
+- FILTER/TYPE DIFFERENCES: f.out_new_sum_90m (TRANSFER to new payee first_seen null, 90m) vs f.out_sum_90m (all 4 OUT types, 90m); f.last_memo (TRANSFER only) vs f.last_out_memo (TRANSFER|MFS_CASHOUT).
+- IRREGULAR NAMES: f.out_cnt_60m (NOT out_count_60m); f.failed_25m (NOT failed_logins_25m); f.card_cnt_5m / f.card_count_10m / f.card_txn_15m / f.card_30m; f.senders_15m[INC] / f.cp_senders_30m[INC] / f.senders_to_cp_60m[INC] / f.payers_60m[EXCL]; failed logins ONLY 20/25/30/45/60m (15m->unknown.failed_logins_15m).
 
 EXAMPLES:
 In: [{"idx":0,"text":"Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."},{"idx":1,"text":"If any one of these holds: the customer has failed to log in 3 or more times in the 15 minutes before this event, whether the payee is new equals the number 1, or the transfer rail is one of an empty list of values, then hold it for the analysts as card testing, and keep checking the rest."},{"idx":2,"text":"If both the number of different accounts that transferred to this payee in the 60 minutes before this event (including this transfer) is 3 or more and it is not the case that the memo is missing or null and the memo contains any of these, ignoring case: \"বিকাশ\", \"Cash\", then decline it as mule activity, and don't check any further rules."}]
@@ -685,8 +711,35 @@ def _parse_chunk_response(
     return valid_by_idx
 
 
+_RETRY_DELAY_RE = re.compile(
+    r"(?:retry|try\s+again)\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?",
+    re.I,
+)
+
+
+def _compute_rate_limit_cooldown(msg: str, default_cooldown: float) -> float:
+    """Compute per-backend 429 cooldown without poisoning transient RPM errors to 300s.
+
+    Only true daily quota exhaustion (PerDay / GenerateRequestsPerDay / daily limit) gets 300s.
+    Transient per-minute 429s with 'Please retry in Xs' honor the parsed delay (clamped 2..25s).
+    """
+    low = msg.lower()
+    if any(
+        tok in low
+        for tok in ("perday", "per_day", "per day", "daily limit", "daily quota", "requestsperday")
+    ):
+        return 300.0
+    m = _RETRY_DELAY_RE.search(msg)
+    if m:
+        val = float(m.group(1))
+        unit = (m.group(2) or "s").lower()
+        sec = val / 1000.0 if unit == "ms" else val
+        return max(2.0, min(25.0, sec))
+    return default_cooldown
+
+
 class LLMRuleCompiler:
-    """Multi-model waterfall compiler with LRU semantic cache, in-flight dedup, and chunking."""
+    """Hybrid deterministic + multi-model waterfall compiler with LRU cache and in-flight dedup."""
 
     def __init__(
         self,
@@ -696,12 +749,14 @@ class LLMRuleCompiler:
         cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
         max_cache_entries: int = MAX_CACHE_ENTRIES,
         chunk_size: int = CHUNK_SIZE,
+        enable_deterministic_parser: bool = True,
     ) -> None:
         self.backends: list[CompilerBackend] = list(backends)
         self.concurrency = max(1, concurrency)
         self.cooldown_sec = cooldown_sec
         self.max_cache_entries = max_cache_entries
         self.chunk_size = max(1, chunk_size)
+        self.enable_deterministic_parser = enable_deterministic_parser
 
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._cache: OrderedDict[str, tuple[dict[str, Any], RuleOutcome, bool]] = OrderedDict()
@@ -743,10 +798,8 @@ class LLMRuleCompiler:
                         )
                     )
 
-        fallback_api_key = (
-            os.getenv("FALLBACK_LLM_API_KEY", "").strip()
-            or os.getenv("MISTRAL_API_KEY", "").strip()
-        )
+        fallback_api_key = os.getenv("FALLBACK_LLM_API_KEY", "").strip()
+        mistral_api_key = os.getenv("MISTRAL_API_KEY", "").strip()
         fallback_base_url = (
             os.getenv("FALLBACK_LLM_BASE_URL", DEFAULT_FALLBACK_BASE_URL).strip()
             or DEFAULT_FALLBACK_BASE_URL
@@ -756,11 +809,35 @@ class LLMRuleCompiler:
             or DEFAULT_FALLBACK_MODEL
         )
         fallback_models = [m.strip() for m in fallback_models_raw.split(",") if m.strip()]
+
         if fallback_api_key and fallback_models:
             for fmodel in fallback_models:
                 backends.append(
                     MistralBackend(
                         api_key=fallback_api_key,
+                        model=fmodel,
+                        base_url=fallback_base_url,
+                    )
+                )
+            # Also wire MISTRAL_API_KEY independently when both Groq/OpenRouter and Mistral are set
+            if mistral_api_key and mistral_api_key != fallback_api_key:
+                mistral_models_raw = (
+                    os.getenv("MISTRAL_MODEL", DEFAULT_FALLBACK_MODEL).strip()
+                    or DEFAULT_FALLBACK_MODEL
+                )
+                for mmodel in [m.strip() for m in mistral_models_raw.split(",") if m.strip()]:
+                    backends.append(
+                        MistralBackend(
+                            api_key=mistral_api_key,
+                            model=mmodel,
+                            base_url=DEFAULT_FALLBACK_BASE_URL,
+                        )
+                    )
+        elif mistral_api_key and fallback_models:
+            for fmodel in fallback_models:
+                backends.append(
+                    MistralBackend(
+                        api_key=mistral_api_key,
                         model=fmodel,
                         base_url=fallback_base_url,
                     )
@@ -904,7 +981,7 @@ class LLMRuleCompiler:
                         )
                 except BackendRateLimitError as exc:
                     msg = str(exc)
-                    cd = 300.0 if ("PerDay" in msg or "retry in" in msg.lower()) else self.cooldown_sec
+                    cd = _compute_rate_limit_cooldown(msg, self.cooldown_sec)
                     backend.cooldown_until = time.monotonic() + cd
                     logger.warning(
                         "backend_failover backend=%s status=429 cooldown=%.1fs",
@@ -989,7 +1066,9 @@ class LLMRuleCompiler:
         ok = False
         try:
             resolved_by_key: dict[str, tuple[dict[str, Any], RuleOutcome, bool]] = {}
-            awaited_futures: dict[str, asyncio.Future[tuple[dict[str, Any], RuleOutcome, bool]]] = {}
+            awaited_futures: dict[
+                str, tuple[str, asyncio.Future[tuple[dict[str, Any], RuleOutcome, bool]]]
+            ] = {}
             owned_items: list[tuple[str, str]] = []
             owned_keys: set[str] = set()
 
@@ -1007,9 +1086,32 @@ class LLMRuleCompiler:
                     resolved_by_key[ckey] = cached
                     continue
 
+                # Sub-millisecond deterministic fast-path before touching any external LLM API
+                if self.enable_deterministic_parser:
+                    det = try_parse_rule_deterministically(rtext)
+                    if det is not None:
+                        det_when, det_outcome, det_stop = det
+                        try:
+                            _, norm_when, norm_outcome, norm_stop = validate_and_normalize_ast({
+                                "idx": 0,
+                                "when": det_when,
+                                "then": {
+                                    "decision": det_outcome.decision,
+                                    "reason": det_outcome.reason,
+                                    "freeze": det_outcome.freeze,
+                                },
+                                "stop": det_stop,
+                            })
+                            det_tuple = (norm_when, norm_outcome, norm_stop)
+                            self._cache_put(ckey, det_tuple)
+                            resolved_by_key[ckey] = det_tuple
+                            continue
+                        except ValueError:
+                            pass
+
                 existing_fut = self._in_flight.get(ckey)
                 if existing_fut is not None:
-                    awaited_futures[ckey] = existing_fut
+                    awaited_futures[ckey] = (rtext, existing_fut)
                     continue
 
                 # Register ownership of compiling this rule text across all concurrent sessions
@@ -1018,12 +1120,14 @@ class LLMRuleCompiler:
                 owned_keys.add(ckey)
                 owned_items.append((ckey, rtext))
 
-            async def _run_owned() -> None:
-                if not owned_items:
+            async def _run_owned_batch(
+                items: list[tuple[str, str]], keys: set[str]
+            ) -> None:
+                if not items:
                     return
                 chunks = [
-                    owned_items[i : i + self.chunk_size]
-                    for i in range(0, len(owned_items), self.chunk_size)
+                    items[i : i + self.chunk_size]
+                    for i in range(0, len(items), self.chunk_size)
                 ]
                 try:
                     chunk_results = await asyncio.gather(
@@ -1033,7 +1137,7 @@ class LLMRuleCompiler:
                     for partial in chunk_results:
                         resolved_by_key.update(partial)
                 finally:
-                    for ckey in owned_keys:
+                    for ckey in keys:
                         if ckey not in resolved_by_key:
                             self._resolve_in_flight_fail(
                                 ckey, f"Rule compilation failed for key {ckey[:8]}"
@@ -1053,12 +1157,34 @@ class LLMRuleCompiler:
 
             coros: list[Any] = []
             if owned_items:
-                coros.append(_run_owned())
-            for ckey, fut in awaited_futures.items():
+                coros.append(_run_owned_batch(owned_items, owned_keys))
+            for ckey, (_, fut) in awaited_futures.items():
                 coros.append(_await_shared(ckey, fut))
 
             if coros:
                 await asyncio.gather(*coros)
+
+            # Takeover recovery: if another session's shared future failed/timed out early,
+            # retry those missing keys ourselves if we still have budget left.
+            if awaited_futures and (deadline - time.monotonic()) >= 0.6:
+                takeover_items: list[tuple[str, str]] = []
+                takeover_keys: set[str] = set()
+                for ckey, (rtext, _) in awaited_futures.items():
+                    if ckey in resolved_by_key:
+                        continue
+                    cached = self._cache_get(ckey)
+                    if cached is not None:
+                        resolved_by_key[ckey] = cached
+                        continue
+                    if ckey not in self._in_flight:
+                        fut_t: asyncio.Future[tuple[dict[str, Any], RuleOutcome, bool]] = (
+                            loop.create_future()
+                        )
+                        self._in_flight[ckey] = fut_t
+                        takeover_keys.add(ckey)
+                        takeover_items.append((ckey, rtext))
+                if takeover_items:
+                    await _run_owned_batch(takeover_items, takeover_keys)
 
             # All-or-nothing activation check
             compiled_rules: list[CompiledRule] = []
